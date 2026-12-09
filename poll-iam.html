@@ -105,6 +105,15 @@
     .screen { padding: 14px 10px; align-items: flex-end; }
     .modal { width: 100%; border-radius: 18px; max-height: 92vh; }
   }
+  /* Fit the modal to the viewport: the head stays put and only .content scrolls. */
+  .screen { position: fixed; inset: 0; min-height: 0; padding: 16px 12px; align-items: center; }
+  .modal { position: relative; top: auto; left: auto; transform: none; max-height: 100%; overflow: hidden; }
+  .head { flex-shrink: 0; }
+  .content { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  @media (max-width: 520px) {
+    .screen { padding: 10px; align-items: center; }
+    .modal { max-height: 100%; }
+  }
 </style>
 
 <body>
@@ -170,7 +179,7 @@
     return Object.assign({}, def, { pages, questions });
   }
 
-  const VARIANT = '{{ variant }}';
+  const VARIANT = '{{ event_properties.${ampl_variant} | default: variant }}';
   window.__VARIANT__ = VARIANT; // for debugging only
 
   const SURVEY = (function () {
@@ -201,7 +210,7 @@
   const EXTERNAL_ID = '{{${user_id}}}';
   const POLL_ID = '{{ poll.id }}';
   const MARKET_NAME = '{{event_properties.${market_name}}}';
-  const SUBMIT_URL = 'https://eo9ujqadjkl294i.m.pipedream.net';
+  const SUBMIT_URL = 'https://prism-ingest-289569404687.us-central1.run.app/survey-response';
 
   const THEME = SURVEY.theme || {};
   const THEME_VARS = { accent: '--a1', bg1: '--bg1', bg2: '--bg2', card: '--card', text: '--text', muted: '--muted', border: '--border' };
@@ -216,6 +225,8 @@
     writeIns: {},
     results: [],
     autoAdvanceTimer: null,
+    submitting: false,
+    pendingSubmission: null,
     pagesLogged: new Set(),
     deckAt: {},
   };
@@ -499,6 +510,11 @@
   `;
 
   function renderPageView() {
+    if (state.pendingSubmission) {
+      if (state.submitting) return '<p role="status">Saving your answers…</p>';
+      return `<p role="alert">We couldn't confirm your submission.</p>
+              <button class="btn primary" data-action="next">Try again</button>`;
+    }
     const page = SURVEY.pages[state.pageIndex] || {};
 
     const header = state.pageIndex === 0
@@ -642,17 +658,9 @@
     submit();
   }
 
-  async function submit() {
-    if (window.brazeBridge) {
-      if (window.brazeBridge.addToUserProperty) {
-        window.brazeBridge.addToUserProperty('crm_surveys_completed', POLL_ID);
-      }
-      if (window.brazeBridge.logClick) {
-        window.brazeBridge.logClick('Submit');
-      }
-    }
-
-    const payload = {
+  function buildSubmission() {
+    return {
+      submission_id: window.crypto?.randomUUID?.(),
       poll_id: POLL_ID,
       device_id: DEVICE_ID,
       external_id: EXTERNAL_ID,
@@ -681,17 +689,46 @@
           return { question, answer, type: q.type };
         })
     };
+  }
 
-    let stats = {};
+  async function submit() {
+    if (state.submitting || state.step === 'done') return;
+    clearTimeout(state.autoAdvanceTimer);
+    // Reuse the payload on retry. The first request may have reached PRISM
+    // even when the browser lost its response.
+    if (!state.pendingSubmission) {
+      state.pendingSubmission = buildSubmission();
+      try { window.brazeBridge?.logClick?.('Submit'); } catch (error) {}
+    }
+    const payload = state.pendingSubmission;
+    state.submitting = true;
+    render();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller && setTimeout(() => controller.abort(), 30000);
+    let response;
     try {
-      const resp = await fetch(SUBMIT_URL, {
+      response = await fetch(SUBMIT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: controller?.signal
       });
-      const data = await resp.json();
-      stats = (data && data.$response && data.$response.body) || data || {};
-    } catch (e) {}
+      if (!response.ok) throw new Error('PRISM returned HTTP ' + response.status);
+    } catch (error) {
+      state.submitting = false;
+      render();
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    // A successful response confirms durable capture. Results are optional.
+    let stats = {};
+    try {
+      const data = await response.json();
+      stats = data?.$response?.body || data || {};
+    } catch (error) {}
+    try { window.brazeBridge?.addToUserProperty?.('crm_surveys_completed', POLL_ID); } catch (error) {}
 
     state.results = buildResults(stats);
     state.step = 'done';
