@@ -105,6 +105,8 @@
   .prism-poll .pp-btn.pp-primary:hover { filter: brightness(0.92); }
   .prism-poll .pp-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
+  .prism-poll .pp-error { margin-top: 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(179, 38, 30, 0.3); background: rgba(179, 38, 30, 0.06); color: #b3261e; font-size: 12.5px; line-height: 1.45; }
+
   .prism-poll .pp-item { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.86); margin-top: 8px; }
   .prism-poll .pp-item b { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .prism-poll .pp-summary-bar { height: 6px; background: rgba(15, 23, 42, 0.05); border-radius: 99px; margin-top: 8px; overflow: hidden; }
@@ -126,7 +128,7 @@
 <script>
 if (!window.PrismPoll) {
   window.PrismPoll = (function () {
-    const SUBMIT_URL = 'https://eo9ujqadjkl294i.m.pipedream.net';
+    const SUBMIT_URL = 'https://prism-ingest-289569404687.us-central1.run.app/survey-response';
     // This widget renders INSIDE a white Insights Hub card. Honoring container
     // vars (bg1/bg2/card/border) would repaint a box inside the card and break
     // the blend; honoring text/muted risks unreadable copy on white. So the Hub
@@ -139,6 +141,13 @@ if (!window.PrismPoll) {
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
       }[c]));
     }
+
+    // Which instances have already been initialized. The dataset flag below only
+    // guards the same DOM node; this Set (singleton — the factory IIFE runs once)
+    // guards the logical poll, so a re-run of the per-instance init() call (Braze
+    // :rerender / brzlp re-activating the inline <script>) can't init + render the
+    // poll a second time, which would otherwise flash the question UI.
+    const initialized = new Set();
 
     // Copy of sync-braze-to-snowflake-p_V9CgJMd/flatten_catalog/normalize-definition.mjs;
     // test/normalize-definition.test.js fails if the two drift.
@@ -182,9 +191,11 @@ if (!window.PrismPoll) {
     }
 
     function init(opts) {
+      if (initialized.has(opts.rootId)) return;
       const ROOT = document.getElementById(opts.rootId);
       if (!ROOT || ROOT.dataset.ppInitialized) return;
       ROOT.dataset.ppInitialized = '1';
+      initialized.add(opts.rootId);
 
       const VARIANT = opts.variant;
       const POLL_ID = opts.pollId;
@@ -246,6 +257,8 @@ if (!window.PrismPoll) {
         results: [],
         autoAdvanceTimer: null,
         pagesLogged: new Set(),
+        submitting: false,
+        pendingSubmission: null,
         deckAt: {},
       };
 
@@ -517,6 +530,11 @@ if (!window.PrismPoll) {
       `;
 
       function renderPageView() {
+        if (state.pendingSubmission) {
+          if (state.submitting) return '<p role="status">Saving your answers…</p>';
+          return `<p class="pp-error" role="alert">We couldn't confirm your submission.</p>
+                  <button class="pp-btn pp-primary" data-action="next">Try again</button>`;
+        }
         const page = SURVEY.pages[state.pageIndex] || {};
 
         // Hub: skip the intro header on page 0 — the card title + the user's
@@ -543,6 +561,7 @@ if (!window.PrismPoll) {
             </button>
           </div>
         `;
+
 
         return `
           ${header}
@@ -579,7 +598,7 @@ if (!window.PrismPoll) {
           </div>
         `).join('');
 
-        const html = templateHtml('data-pp-outro') || DEFAULT_OUTRO;
+        const html = DEFAULT_OUTRO;
         const wrapper = document.createElement('div');
         wrapper.innerHTML = html;
         // Hub: drop redundant outro chrome — the card already shows a completed
@@ -674,17 +693,9 @@ if (!window.PrismPoll) {
         submit();
       }
 
-      async function submit() {
-        if (window.brazeBridge) {
-          if (window.brazeBridge.addToUserProperty) {
-            window.brazeBridge.addToUserProperty('crm_surveys_completed', POLL_ID);
-          }
-          if (window.brazeBridge.logClick) {
-            window.brazeBridge.logClick('Submit');
-          }
-        }
-
-        const payload = {
+      function buildSubmission() {
+        return {
+          submission_id: window.crypto?.randomUUID?.(),
           poll_id: POLL_ID,
           device_id: DEVICE_ID,
           external_id: getExternalId(),
@@ -713,17 +724,46 @@ if (!window.PrismPoll) {
               return { question, answer, type: q.type };
             })
         };
+      }
 
-        let stats = {};
+      async function submit() {
+        if (state.submitting || state.step === 'done') return;
+        clearTimeout(state.autoAdvanceTimer);
+        // Reuse the payload on retry. The first request may have reached PRISM
+        // even when the browser lost its response.
+        if (!state.pendingSubmission) {
+          state.pendingSubmission = buildSubmission();
+          try { window.brazeBridge?.logClick?.('Submit'); } catch (error) {}
+        }
+        const payload = state.pendingSubmission;
+        state.submitting = true;
+        render();
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller && setTimeout(() => controller.abort(), 30000);
+        let response;
         try {
-          const resp = await fetch(SUBMIT_URL, {
+          response = await fetch(SUBMIT_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload),
+            signal: controller?.signal
           });
-          const data = await resp.json();
-          stats = (data && data.$response && data.$response.body) || data || {};
-        } catch (e) {}
+          if (!response.ok) throw new Error('PRISM returned HTTP ' + response.status);
+        } catch (error) {
+          state.submitting = false;
+          render();
+          return;
+        } finally {
+          clearTimeout(timer);
+        }
+
+        // A successful response confirms durable capture. Results are optional.
+        let stats = {};
+        try {
+          const data = await response.json();
+          stats = data?.$response?.body || data || {};
+        } catch (error) {}
+        try { window.brazeBridge?.addToUserProperty?.('crm_surveys_completed', POLL_ID); } catch (error) {}
 
         state.results = buildResults(stats);
         state.step = 'done';

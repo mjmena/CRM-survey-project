@@ -519,7 +519,7 @@ This is the live renderer with Liquid stripped and three placeholders. Substitut
   const EXTERNAL_ID = 'preview-user';
   const POLL_ID = SURVEY.poll_id || 'preview';
   const MARKET_NAME = 'preview';
-  const SUBMIT_URL = 'https://eo9ujqadjkl294i.m.pipedream.net';
+  const SUBMIT_URL = 'https://prism-ingest-289569404687.us-central1.run.app/survey-response';
 
   const THEME = SURVEY.theme || {};
   const THEME_VARS = { accent: '--a1', bg1: '--bg1', bg2: '--bg2', card: '--card', text: '--text', muted: '--muted', border: '--border' };
@@ -527,7 +527,7 @@ This is the live renderer with Liquid stripped and three placeholders. Substitut
   Object.entries(THEME_VARS).forEach(([key, cssVar]) => { if (THEME[key]) root.style.setProperty(cssVar, THEME[key]); });
   const OPT_ANIM_CLASS = ['spin', 'pulse'].includes(THEME.option_style) ? 'anim-' + THEME.option_style : '';
 
-  const state = { step: 'page', pageIndex: 0, answers: {}, writeIns: {}, results: [], autoAdvanceTimer: null };
+  const state = { step: 'page', pageIndex: 0, answers: {}, writeIns: {}, results: [], autoAdvanceTimer: null, submitting: false, pendingSubmission: null };
 
   function evalUserPredicate(p) { return true; }
   function evalAnswerPredicate(p) {
@@ -662,6 +662,11 @@ This is the live renderer with Liquid stripped and three placeholders. Substitut
   const DEFAULT_INTRO = `<h3 class="title">${esc(SURVEY.title || '')}</h3><p class="sub">Your responses help us understand what readers are thinking.</p>`;
   const DEFAULT_OUTRO = `<h3 class="title">Thanks!</h3><p class="sub">Here's how your answers compare to other readers.</p><div data-results-slot></div><div class="nav" style="margin-top:14px;"><button class="btn" data-action="dismiss">Close</button></div>`;
   function renderPageView() {
+    if (state.pendingSubmission) {
+      if (state.submitting) return '<p role="status">Saving your answers…</p>';
+      return `<p role="alert">We couldn't confirm your submission.</p>
+              <button class="btn primary" data-action="next">Try again</button>`;
+    }
     const page = SURVEY.pages[state.pageIndex] || {};
     const header = state.pageIndex === 0 ? (templateHtml('tmpl-intro') || DEFAULT_INTRO) : (page.title ? `<h3 class="title">${esc(page.title)}</h3>` : '');
     const progress = SURVEY.pages.length > 1 ? `<div class="progress">${SURVEY.pages.map((_, i) => `<div class="bar"><i style="width:${i < state.pageIndex ? 100 : i === state.pageIndex ? 50 : 0}%"></i></div>`).join('')}</div>` : '';
@@ -691,10 +696,68 @@ This is the live renderer with Liquid stripped and three placeholders. Substitut
   function setWriteInAnswer(qk, value) { state.writeIns[qk] = value; const nextBtn = document.querySelector('[data-action="next"]'); if (nextBtn) nextBtn.disabled = !canAdvance(); }
   function prevPage() { for (let i = state.pageIndex - 1; i >= 0; i--) { if (isPageVisible(SURVEY.pages[i])) { state.pageIndex = i; render(); return; } } }
   function nextPage() { clearTimeout(state.autoAdvanceTimer); for (let i = state.pageIndex + 1; i < SURVEY.pages.length; i++) { if (isPageVisible(SURVEY.pages[i])) { state.pageIndex = i; render(); return; } } submit(); }
+  function buildSubmission() {
+    return {
+      submission_id: window.crypto?.randomUUID?.(),
+      poll_id: POLL_ID,
+      device_id: DEVICE_ID,
+      external_id: EXTERNAL_ID,
+      market_name: MARKET_NAME,
+      variant: VARIANT,
+      submitted_at: new Date().toISOString(),
+      answers: Object.entries(state.answers)
+        .filter(([qk]) => SURVEY.questions[qk])
+        .map(([question, answer]) => {
+          const q = SURVEY.questions[question];
+          const writeInOpt = (q.options || []).find(o => o.write_in);
+          if (writeInOpt && q.type === 'single' && answer === writeInOpt.value) {
+            return { question, answer: state.writeIns[question] || answer, type: q.type, write_in: true };
+          }
+          if (writeInOpt && q.type === 'multi' && Array.isArray(answer) && answer.includes(writeInOpt.value)) {
+            const rest = answer.filter(v => v !== writeInOpt.value);
+            const text = state.writeIns[question];
+            return { question, answer: text ? [...rest, text] : rest, type: q.type, write_in: true };
+          }
+          return { question, answer, type: q.type };
+        })
+    };
+  }
+
   async function submit() {
-    const payload = { poll_id: POLL_ID, device_id: DEVICE_ID, external_id: EXTERNAL_ID, market_name: MARKET_NAME, variant: VARIANT, submitted_at: new Date().toISOString(), answers: Object.entries(state.answers).filter(([qk]) => SURVEY.questions[qk]).map(([question, answer]) => { const q = SURVEY.questions[question]; const writeInOpt = (q.options || []).find(o => o.write_in); if (writeInOpt && q.type === 'single' && answer === writeInOpt.value) return { question, answer: state.writeIns[question] || answer, type: q.type, write_in: true }; if (writeInOpt && q.type === 'multi' && Array.isArray(answer) && answer.includes(writeInOpt.value)) { const rest = answer.filter(v => v !== writeInOpt.value); const text = state.writeIns[question]; return { question, answer: text ? [...rest, text] : rest, type: q.type, write_in: true }; } return { question, answer, type: q.type }; }) };
+    if (state.submitting || state.step === 'done') return;
+    clearTimeout(state.autoAdvanceTimer);
+    // Reuse the payload on retry. The first request may have reached PRISM
+    // even when the browser lost its response.
+    if (!state.pendingSubmission) state.pendingSubmission = buildSubmission();
+    const payload = state.pendingSubmission;
+    state.submitting = true;
+    render();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller && setTimeout(() => controller.abort(), 30000);
+    let response;
+    try {
+      response = await fetch(SUBMIT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller?.signal
+      });
+      if (!response.ok) throw new Error('PRISM returned HTTP ' + response.status);
+    } catch (error) {
+      state.submitting = false;
+      render();
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    // A successful response confirms durable capture. Results are optional.
     let stats = {};
-    try { const resp = await fetch(SUBMIT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }); const data = await resp.json(); stats = (data && data.$response && data.$response.body) || data || {}; } catch (e) {}
+    try {
+      const data = await response.json();
+      stats = data?.$response?.body || data || {};
+    } catch (error) {}
+
     state.results = buildResults(stats); state.step = 'done'; render();
     setTimeout(() => { state.results.forEach(r => { if (r.percentage == null) return; const bar = document.querySelector(`[data-bar="${CSS.escape(r.qk + '|' + r.value)}"]`); if (bar) bar.style.width = r.percentage + '%'; }); }, 50);
   }
